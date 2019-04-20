@@ -3,9 +3,11 @@ import re
 import sys
 import traceback
 import subprocess
+import binascii
 
 def check_output(*popenargs, **kwargs):
-    process = subprocess.Popen(stdout=subprocess.PIPE, *popenargs, **kwargs)
+    process = subprocess.Popen(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               *popenargs, **kwargs)
     output, unused_err = process.communicate()
     retcode = process.poll()
     if retcode:
@@ -13,37 +15,42 @@ def check_output(*popenargs, **kwargs):
     return output
 
 def _get_version():
+    ret = None
+    dir_name = __loader__.path
     try:
+        ret = check_output(['git', 'describe', '--always', '--dirty'],
+                cwd=os.path.dirname(os.path.abspath(sys.argv[0]))
+                ).strip().decode('ascii')
+    except:
+        pass
+    try:
+        ret = check_output(['git.cmd', 'describe', '--always', '--dirty'],
+                cwd=os.path.dirname(os.path.abspath(sys.argv[0]))
+                ).strip().decode('ascii')
+    except:
+        pass
+
+    cur_ver = None
+    ver_file = '%s/VERSION' % os.path.dirname(os.path.dirname(dir_name))
+    try:
+        with open(ver_file, 'r', encoding='UTF-8') as fh:
+            cur_ver = fh.read().strip()
+    except FileNotFoundError:
+        pass
+
+    if ret is not None and cur_ver != ret:
         try:
-            return check_output(['git', 'describe', '--always', '--dirty'], cwd=os.path.dirname(os.path.abspath(sys.argv[0]))).strip()
-        except:
+            with open(ver_file, 'w+', encoding='UTF-8') as fh:
+                fh.write(ret)
+        except PermissionError as err:
+            print(err)
             pass
-        try:
-            return check_output(['git.cmd', 'describe', '--always', '--dirty'], cwd=os.path.dirname(os.path.abspath(sys.argv[0]))).strip()
-        except:
-            pass
-        
-        root_dir = os.path.abspath(os.path.dirname(sys.argv[0]))
-        git_dir = os.path.join(root_dir, '.git')
-        if os.path.exists(git_dir):
-            head = open(os.path.join(git_dir, 'HEAD')).read().strip()
-            prefix = 'ref: '
-            if head.startswith(prefix):
-                path = head[len(prefix):].split('/')
-                return open(os.path.join(git_dir, *path)).read().strip()[:7]
-            else:
-                return head[:7]
-        
-        dir_name = os.path.split(root_dir)[1]
-        match = re.match('p2pool-([.0-9]+)', dir_name)
-        if match:
-            return match.groups()[0]
-        
-        return 'unknown %s' % (dir_name.encode('hex'),)
-    except Exception, e:
-        traceback.print_exc()
-        return 'unknown %s' % (str(e).encode('hex'),)
+        finally:
+            cur_ver = ret
+
+    return cur_ver
 
 __version__ = _get_version()
 
 DEBUG = True
+BENCH = False
