@@ -65,6 +65,13 @@ def is_segwit_activated(version, net):
     return version >= segwit_activation_version and segwit_activation_version > 0
 
 DONATION_SCRIPT = '4104ffd03de44a6e11b9917f3a29f9443283d9871c9d743ef30d5eddcd37094b64d1b3d8090496b53256786bf5c82932ec23c3b74d9f05a6f95a8b5529352656664bac'.decode('hex')
+def donation_script_to_address(net):
+    try:
+        return bitcoin_data.script2_to_address(
+                DONATION_SCRIPT, net.PARENT.ADDRESS_VERSION, -1, net.PARENT)
+    except ValueError:
+        return bitcoin_data.script2_to_address(
+                DONATION_SCRIPT, net.PARENT.ADDRESS_P2SH_VERSION, -1, net.PARENT)
 
 class BaseShare(object):
     VERSION = 0
@@ -104,14 +111,17 @@ class BaseShare(object):
                 ('previous_share_hash', pack.PossiblyNoneType(0, pack.IntType(256))),
                 ('coinbase', pack.VarStrType()),
                 ('nonce', pack.IntType(32)),
-                ('pubkey_hash', pack.IntType(160)),
+                ] + ([('address', pack.VarStrType())]
+                        if cls.VERSION >= 34
+                            else [('pubkey_hash', pack.IntType(160))]) + [
                 ('subsidy', pack.IntType(64)),
                 ('donation', pack.IntType(16)),
                 ('stale_info', pack.EnumType(pack.IntType(8), dict((k, {0: None, 253: 'orphan', 254: 'doa'}.get(k, 'unk%i' % (k,))) for k in xrange(256)))),
                 ('desired_version', pack.VarIntType()),
-            ]))] + ([segwit_data] if is_segwit_activated(cls.VERSION, net) else []) + [
+            ]))] + ([segwit_data] if is_segwit_activated(cls.VERSION, net) else []) + ([
             ('new_transaction_hashes', pack.ListType(pack.IntType(256))),
             ('transaction_hash_refs', pack.ListType(pack.VarIntType(), 2)), # pairs of share_count, tx_count
+            ] if cls.VERSION < 34 else []) + [
             ('far_share_hash', pack.PossiblyNoneType(0, pack.IntType(256))),
             ('max_bits', bitcoin_data.FloatingIntegerType()),
             ('bits', bitcoin_data.FloatingIntegerType()),
@@ -168,10 +178,11 @@ class BaseShare(object):
         t1 = time.time()
         past_shares = list(tracker.get_chain(share_data['previous_share_hash'], min(height, 100)))
         tx_hash_to_this = {}
-        for i, share in enumerate(past_shares):
-            for j, tx_hash in enumerate(share.new_transaction_hashes):
-                if tx_hash not in tx_hash_to_this:
-                    tx_hash_to_this[tx_hash] = [1+i, j] # share_count, tx_count
+        if cls.VERSION < 34:
+            for i, share in enumerate(past_shares):
+                for j, tx_hash in enumerate(share.new_transaction_hashes):
+                    if tx_hash not in tx_hash_to_this:
+                        tx_hash_to_this[tx_hash] = [1+i, j] # share_count, tx_count
         t2 = time.time()
         for tx_hash, fee in desired_other_transaction_hashes_and_fees:
             if known_txs is not None:
@@ -244,14 +255,32 @@ class BaseShare(object):
         assert total_weight == sum(weights.itervalues()) + donation_weight, (total_weight, sum(weights.itervalues()) + donation_weight)
         
         amounts = dict((script, share_data['subsidy']*(199*weight)//(200*total_weight)) for script, weight in weights.iteritems()) # 99.5% goes according to weights prior to this share
-        this_script = bitcoin_data.pubkey_hash_to_script2(share_data['pubkey_hash'])
-        amounts[this_script] = amounts.get(this_script, 0) + share_data['subsidy']//200 # 0.5% goes to block finder
-        amounts[DONATION_SCRIPT] = amounts.get(DONATION_SCRIPT, 0) + share_data['subsidy'] - sum(amounts.itervalues()) # all that's left over is the donation weight and some extra satoshis due to rounding
+        if 'address' not in share_data:
+            this_address = bitcoin_data.pubkey_hash_to_address(
+                    share_data['pubkey_hash'], net.PARENT.ADDRESS_VERSION,
+                    -1, net.PARENT)
+        else:
+            this_address = share_data['address']
+        donation_address = donation_script_to_address(net)
+        # 0.5% goes to block finder
+        amounts[this_address] = amounts.get(this_address, 0) \
+                                + share_data['subsidy']//200
+        # all that's left over is the donation weight and some extra
+        # satoshis due to rounding
+        amounts[donation_address] = amounts.get(donation_address, 0) \
+                                    + share_data['subsidy'] \
+                                    - sum(amounts.itervalues())
+        if cls.VERSION < 34 and 'pubkey_hash' not in share_data:
+            share_data['pubkey_hash'], _, _ = bitcoin_data.address_to_pubkey_hash(
+                    this_address, net.PARENT)
+            del(share_data['address'])
         
         if sum(amounts.itervalues()) != share_data['subsidy'] or any(x < 0 for x in amounts.itervalues()):
             raise ValueError()
-        
-        dests = sorted(amounts.iterkeys(), key=lambda script: (script == DONATION_SCRIPT, amounts[script], script))[-4000:] # block length limit, unlikely to ever be hit
+
+        # block length limit, unlikely to ever be hit
+        dests = sorted(amounts.iterkeys(), key=lambda address: (
+            address == donation_address, amounts[address], address))[-4000:]
         if len(dests) >= 200:
             print "found %i payment dests. Antminer S9s may crash when this is close to 226." % len(dests)
 
@@ -279,11 +308,12 @@ class BaseShare(object):
                         (previous_share.timestamp + net.SHARE_PERIOD) + (net.SHARE_PERIOD - 1),)) if previous_share is not None else desired_timestamp
                       ) if cls.VERSION < 32 else
                       max(desired_timestamp, (previous_share.timestamp + 1)) if previous_share is not None else desired_timestamp,
-            new_transaction_hashes=new_transaction_hashes,
-            transaction_hash_refs=transaction_hash_refs,
             absheight=((previous_share.absheight if previous_share is not None else 0) + 1) % 2**32,
             abswork=((previous_share.abswork if previous_share is not None else 0) + bitcoin_data.target_to_average_attempts(bits.target)) % 2**128,
         )
+        if cls.VERSION < 34:
+            share_info['new_transaction_hashes'] = new_transaction_hashes
+            share_info['transaction_hash_refs'] = transaction_hash_refs
 
         if previous_share != None and desired_timestamp > previous_share.timestamp + 180:
             print "Warning: Previous share's timestamp is %i seconds old." % int(desired_timestamp - previous_share.timestamp)
@@ -298,6 +328,11 @@ class BaseShare(object):
         if segwit_activated:
             share_info['segwit_data'] = segwit_data
         
+        payouts = [dict(value=amounts[addr],
+                        script=bitcoin_data.address_to_script2(addr, net.PARENT)
+                        ) for addr in dests if amounts[addr] and addr != donation_address]
+        payouts.append({'script': DONATION_SCRIPT, 'value': amounts[donation_address]})
+
         gentx = dict(
             version=1,
             tx_ins=[dict(
@@ -305,9 +340,14 @@ class BaseShare(object):
                 sequence=None,
                 script=share_data['coinbase'],
             )],
-            tx_outs=([dict(value=0, script='\x6a\x24\xaa\x21\xa9\xed' + pack.IntType(256).pack(witness_commitment_hash))] if segwit_activated else []) +
-                [dict(value=amounts[script], script=script) for script in dests if amounts[script] or script == DONATION_SCRIPT] +
-                [dict(value=0, script='\x6a\x28' + cls.get_ref_hash(net, share_info, ref_merkle_link) + pack.IntType(64).pack(last_txout_nonce))],
+            tx_outs=([dict(value=0, script='\x6a\x24\xaa\x21\xa9\xed' \
+                                           + pack.IntType(256).pack(
+                                                witness_commitment_hash))]
+                                           if segwit_activated else []) \
+                    + payouts \
+                    + [dict(value=0, script='\x6a\x28' + cls.get_ref_hash(
+                        net, share_info, ref_merkle_link) \
+                                + pack.IntType(64).pack(last_txout_nonce))],
             lock_time=0,
         )
         if segwit_activated:
@@ -363,11 +403,12 @@ class BaseShare(object):
         self.naughty = 0
 
         # save some memory if we can
-        txrefs = self.share_info['transaction_hash_refs']
-        if txrefs and max(txrefs) < 2**16:
-            self.share_info['transaction_hash_refs'] = array.array('H', txrefs)
-        elif txrefs and max(txrefs) < 2**32: # in case we see blocks with more than 65536 tx in the future
-            self.share_info['transaction_hash_refs'] = array.array('L', txrefs)
+        if self.VERSION < 34:
+            txrefs = self.share_info['transaction_hash_refs']
+            if txrefs and max(txrefs) < 2**16:
+                self.share_info['transaction_hash_refs'] = array.array('H', txrefs)
+            elif txrefs and max(txrefs) < 2**32: # in case we see blocks with more than 65536 tx in the future
+                self.share_info['transaction_hash_refs'] = array.array('L', txrefs)
         
         segwit_activated = is_segwit_activated(self.VERSION, net)
         
@@ -384,19 +425,30 @@ class BaseShare(object):
         self.target = self.share_info['bits'].target
         self.timestamp = self.share_info['timestamp']
         self.previous_hash = self.share_data['previous_share_hash']
-        self.new_script = bitcoin_data.pubkey_hash_to_script2(self.share_data['pubkey_hash'])
+        if self.VERSION >= 34:
+            self.new_script = bitcoin_data.address_to_script2(
+                    self.share_data['address'], net.PARENT)
+            self.address = self.share_data['address']
+        else:
+            self.new_script = bitcoin_data.pubkey_hash_to_script2(
+                    self.share_data['pubkey_hash'],
+                    net.PARENT.ADDRESS_VERSION, -1, net.PARENT)
+            self.address = bitcoin_data.pubkey_hash_to_address(
+                    self.share_data['pubkey_hash'],
+                    net.PARENT.ADDRESS_VERSION, -1, net.PARENT)
         self.desired_version = self.share_data['desired_version']
         self.absheight = self.share_info['absheight']
         self.abswork = self.share_info['abswork']
         if net.NAME == 'bitcoin' and self.absheight > 3927800 and self.desired_version == 16:
             raise ValueError("This is not a hardfork-supporting share!")
         
-        n = set()
-        for share_count, tx_count in self.iter_transaction_hash_refs():
-            assert share_count < 110
-            if share_count == 0:
-                n.add(tx_count)
-        assert n == set(range(len(self.share_info['new_transaction_hashes'])))
+        if self.VERSION < 34:
+            n = set()
+            for share_count, tx_count in self.iter_transaction_hash_refs():
+                assert share_count < 110
+                if share_count == 0:
+                    n.add(tx_count)
+            assert n == set(range(len(self.share_info['new_transaction_hashes'])))
         
         self.gentx_hash = check_hash_link(
             self.hash_link,
@@ -416,7 +468,8 @@ class BaseShare(object):
             from p2pool import p2p
             raise p2p.PeerMisbehavingError('share PoW invalid')
         
-        self.new_transaction_hashes = self.share_info['new_transaction_hashes']
+        if self.VERSION < 34:
+            self.new_transaction_hashes = self.share_info['new_transaction_hashes']
         
         # XXX eww
         self.time_seen = time.time()
@@ -428,8 +481,11 @@ class BaseShare(object):
         return dict(type=self.VERSION, contents=self.share_type.pack(self.contents))
     
     def iter_transaction_hash_refs(self):
-        return zip(self.share_info['transaction_hash_refs'][::2], self.share_info['transaction_hash_refs'][1::2])
-    
+        try:
+            return zip(self.share_info['transaction_hash_refs'][::2], self.share_info['transaction_hash_refs'][1::2])
+        except AttributeError:
+            return zip()
+
     def check(self, tracker, known_txs=None, block_abs_height_func=None, feecache=None):
         from p2pool import p2p
         if self.timestamp > int(time.time()) + 600:
@@ -451,7 +507,10 @@ class BaseShare(object):
             elif type(self) is type(previous_share).SUCCESSOR:
                 raise p2p.PeerMisbehavingError('switch without enough history')
         
-        other_tx_hashes = [tracker.items[tracker.get_nth_parent_hash(self.hash, share_count)].share_info['new_transaction_hashes'][tx_count] for share_count, tx_count in self.iter_transaction_hash_refs()]
+        if self.VERSION < 34:
+            other_tx_hashes = [tracker.items[tracker.get_nth_parent_hash(self.hash, share_count)].share_info['new_transaction_hashes'][tx_count] for share_count, tx_count in self.iter_transaction_hash_refs()]
+        else:
+            other_tx_hashes = []
         if known_txs is not None and not isinstance(known_txs, dict):
             print "Performing maybe-unnecessary packing and hashing"
             known_txs = dict((bitcoin_data.hash256(bitcoin_data.tx_type.pack(tx)), tx) for tx in known_txs)
@@ -459,29 +518,26 @@ class BaseShare(object):
         share_info, gentx, other_tx_hashes2, get_share = self.generate_transaction(tracker, self.share_info['share_data'], self.header['bits'].target, self.share_info['timestamp'], self.share_info['bits'].target, self.contents['ref_merkle_link'], [(h, None) for h in other_tx_hashes], self.net,
             known_txs=None, last_txout_nonce=self.contents['last_txout_nonce'], segwit_data=self.share_info.get('segwit_data', None))
 
-        # check for excessive fees
-        if self.share_data['previous_share_hash'] is not None and block_abs_height_func is not None:
-            height = (block_abs_height_func(self.header['previous_block'])+1)
-            base_subsidy = self.net.PARENT.SUBSIDY_FUNC(height)
-            #print "height == %i, base_subsidy = %i, hash = %x" % (height, base_subsidy, self.header['previous_block'])
-            fees = [feecache[x] for x in other_tx_hashes if x in feecache]
-            missing = sum([1 for x in other_tx_hashes if not x in feecache])
-            #print "Missing %i transactions of %i with %i known" % (missing, len(other_tx_hashes), len(feecache))
-            if missing == 0:
-                max_subsidy = sum(fees) + base_subsidy
-                details = "Max allowed = %i, requested subsidy = %i, share hash = %064x, miner = %s" % (max_subsidy, self.share_data['subsidy'], self.hash, bitcoin_data.script2_to_address(self.new_script, self.net.PARENT))
-                if self.share_data['subsidy'] > max_subsidy:
-                    self.naughty = 1
-                    # Raising an error would make running this code fork the network. Perhaps we can include this when we fork to share version 34.
-                    # But probably not. This detection of naughty shares is still heuristic, and will sometimes fail to detect a naughty share
-                    # when the feecache is empty.
-                    # For now, we'll just punish shares via the self.naughty = True flag.
-                    # raise ValueError("Excessive block reward in share! Naughty. " + details)
-                    print "Excessive block reward in share! Naughty. " + details
-                elif self.share_data['subsidy'] < max_subsidy:
-                    print "Strange, we received a share that did not include as many coins in the block reward as was allowed. "
-                    print "While permitted by the protocol, this causes coins to be lost forever if mined as a block, and costs us money."
-                    print details
+        if self.VERSION < 34:
+            # check for excessive fees
+            if self.share_data['previous_share_hash'] is not None and block_abs_height_func is not None:
+                height = (block_abs_height_func(self.header['previous_block'])+1)
+                base_subsidy = self.net.PARENT.SUBSIDY_FUNC(height)
+                fees = [feecache[x] for x in other_tx_hashes if x in feecache]
+                missing = sum([1 for x in other_tx_hashes if not x in feecache])
+                if missing == 0:
+                    max_subsidy = sum(fees) + base_subsidy
+                    details = "Max allowed = %i, requested subsidy = %i, share hash = %064x, miner = %s" % (
+                            max_subsidy, self.share_data['subsidy'], self.hash,
+                            self.address)
+                    if self.share_data['subsidy'] > max_subsidy:
+                        self.naughty = 1
+                        print "Excessive block reward in share! Naughty. " + details
+                    elif self.share_data['subsidy'] < max_subsidy:
+                        print "Strange, we received a share that did not include as many coins in the block reward as was allowed. "
+                        print "While permitted by the protocol, this causes coins to be lost forever if mined as a block, and costs us money."
+                        print details
+
         if self.share_data['previous_share_hash'] and tracker.items[self.share_data['previous_share_hash']].naughty:
             print "naughty ancestor found %i generations ago" % tracker.items[self.share_data['previous_share_hash']].naughty
             # I am not easily angered ...
@@ -495,8 +551,9 @@ class BaseShare(object):
             raise ValueError('share_info invalid')
         if bitcoin_data.get_txid(gentx) != self.gentx_hash:
             raise ValueError('''gentx doesn't match hash_link''')
-        if bitcoin_data.calculate_merkle_link([None] + other_tx_hashes, 0) != self.merkle_link: # the other hash commitments are checked in the share_info assertion
-            raise ValueError('merkle_link and other_tx_hashes do not match')
+        if self.VERSION < 34:
+            if bitcoin_data.calculate_merkle_link([None] + other_tx_hashes, 0) != self.merkle_link: # the other hash commitments are checked in the share_info assertion
+                raise ValueError('merkle_link and other_tx_hashes do not match')
         
         update_min_protocol_version(counts, self)
 
@@ -506,17 +563,30 @@ class BaseShare(object):
         type(self).gentx_size   = self.gentx_size # saving this share's gentx size as a class variable is an ugly hack, and you're welcome to hate me for doing it. But it works.
         type(self).gentx_weight = self.gentx_weight
 
-        if not self.naughty: print "Received good share: diff=%.2e hash=%064x miner=%s" % (self.net.PARENT.DUMB_SCRYPT_DIFF*float(bitcoin_data.target_to_difficulty(self.target)), self.hash, bitcoin_data.script2_to_address(self.new_script, self.net.PARENT))
-        else: print "Received naughty=%i share: diff=%.2e hash=%064x miner=%s" % (self.naughty, self.net.PARENT.DUMB_SCRYPT_DIFF*float(bitcoin_data.target_to_difficulty(self.target)), self.hash, bitcoin_data.script2_to_address(self.new_script, self.net.PARENT))
+        _diff = self.net.PARENT.DUMB_SCRYPT_DIFF*float(
+                bitcoin_data.target_to_difficulty(self.target))
+        if not self.naughty:
+            print("Received good share: diff=%.2e hash=%064x miner=%s" %
+                    (_diff, self.hash, self.address))
+        else:
+            print("Received naughty=%i share: diff=%.2e hash=%064x miner=%s" %
+                    (self.naughty, _diff, self.hash, self.address))
         return gentx # only used by as_block
     
     def get_other_tx_hashes(self, tracker):
-        parents_needed = max(share_count for share_count, tx_count in self.iter_transaction_hash_refs()) if self.share_info['transaction_hash_refs'] else 0
+        parents_needed = max(share_count for share_count, tx_count in self.iter_transaction_hash_refs()) if self.share_info.get('transaction_hash_refs', None) else 0
         parents = tracker.get_height(self.hash) - 1
         if parents < parents_needed:
             return None
         last_shares = list(tracker.get_chain(self.hash, parents_needed + 1))
-        return [last_shares[share_count].share_info['new_transaction_hashes'][tx_count] for share_count, tx_count in self.iter_transaction_hash_refs()]
+        ret = []
+        for share_count, tx_count in self.iter_transaction_hash_refs():
+            try:
+                ret.append(last_shares[share_count]
+                              .share_info['new_transaction_hashes'][tx_count])
+            except AttributeError:
+                continue
+        return ret
     
     def _get_other_txs(self, tracker, known_txs):
         other_tx_hashes = self.get_other_tx_hashes(tracker)
@@ -535,7 +605,10 @@ class BaseShare(object):
             return self.naughty, 'naughty share (excessive block reward or otherwise would make an invalid block)'
         if self.naughty:
             return self.naughty, 'descendent of naughty share                                                    '
-        other_txs = self._get_other_txs(tracker, known_txs)
+        if self.VERSION < 34:
+            other_txs = self._get_other_txs(tracker, known_txs)
+        else:
+            other_txs = None
         if other_txs is None:
             pass
         else:
@@ -555,23 +628,28 @@ class BaseShare(object):
             return None # not all txs present
         return dict(header=self.header, txs=[self.check(tracker, other_txs)] + other_txs)
 
+class SegwitMiningShare(BaseShare):
+    VERSION = 34
+    VOTING_VERSION = 34
+    SUCCESSOR = None
+
 class NewShare(BaseShare):
     VERSION = 33
     VOTING_VERSION = 33
-    SUCCESSOR = None
+    SUCCESSOR = SegwitMiningShare
 
 class PreSegwitShare(BaseShare):
     VERSION = 32
     VOTING_VERSION = 32
-    SUCCESSOR = NewShare
+    SUCCESSOR = SegwitMiningShare
 
 class Share(BaseShare):
     VERSION = 17
     VOTING_VERSION = 17
-    SUCCESSOR = NewShare
+    SUCCESSOR = SegwitMiningShare
 
 
-share_versions = {s.VERSION:s for s in [NewShare, PreSegwitShare, Share]}
+share_versions = {s.VERSION:s for s in [SegwitMiningShare, NewShare, PreSegwitShare, Share]}
 
 class WeightsSkipList(forest.TrackerSkipList):
     # share_count, weights, total_weight
@@ -580,7 +658,8 @@ class WeightsSkipList(forest.TrackerSkipList):
         from p2pool.bitcoin import data as bitcoin_data
         share = self.tracker.items[element]
         att = bitcoin_data.target_to_average_attempts(share.target)
-        return 1, {share.new_script: att*(65535-share.share_data['donation'])}, att*65535, att*share.share_data['donation']
+        return (1, {share.address: att*(65535-share.share_data['donation'])},
+                att*65535, att*share.share_data['donation'])
     
     def combine_deltas(self, (share_count1, weights1, total_weight1, total_donation_weight1), (share_count2, weights2, total_weight2, total_donation_weight2)):
         return share_count1 + share_count2, math.add_dicts(weights1, weights2), total_weight1 + total_weight2, total_donation_weight1 + total_donation_weight2
@@ -818,21 +897,29 @@ def get_stale_counts(tracker, share_hash, lookbehind, rates=False):
         res = dict((k, v/dt) for k, v in res.iteritems())
     return res
 
-def get_user_stale_props(tracker, share_hash, lookbehind):
+def get_user_stale_props(tracker, share_hash, lookbehind, net):
     res = {}
     for share in tracker.get_chain(share_hash, lookbehind - 1):
-        stale, total = res.get(share.share_data['pubkey_hash'], (0, 0))
+        if share.VERSION < 34:
+            stale, total = res.get(share.share_data['pubkey_hash'], (0, 0))
+            key = bitcoin_data.pubkey_hash_to_address(
+                    share.share_data['pubkey_hash'], net.ADDRESS_VERSION, -1,
+                    net)
+        else:
+            key = share.share_data['address']
+            stale, total = res.get(key, (0, 0))
         total += 1
         if share.share_data['stale_info'] is not None:
             stale += 1
             total += 1
-        res[share.share_data['pubkey_hash']] = stale, total
+        res[key] = stale, total
     return dict((pubkey_hash, stale/total) for pubkey_hash, (stale, total) in res.iteritems())
 
 def get_expected_payouts(tracker, best_share_hash, block_target, subsidy, net):
     weights, total_weight, donation_weight = tracker.get_cumulative_weights(best_share_hash, min(tracker.get_height(best_share_hash), net.REAL_CHAIN_LENGTH), 65535*net.SPREAD*bitcoin_data.target_to_average_attempts(block_target))
     res = dict((script, subsidy*weight//total_weight) for script, weight in weights.iteritems())
-    res[DONATION_SCRIPT] = res.get(DONATION_SCRIPT, 0) + subsidy - sum(res.itervalues())
+    donation_addr = donation_script_to_address(net)
+    res[donation_addr] = res.get(donation_addr, 0) + subsidy - sum(res.itervalues())
     return res
 
 def get_desired_version_counts(tracker, best_share_hash, dist):
@@ -849,7 +936,7 @@ def get_warnings(tracker, best_share, net, bitcoind_getinfo, bitcoind_work_value
     majority_desired_version = max(desired_version_counts, key=lambda k: desired_version_counts[k])
     if majority_desired_version not in share_versions and desired_version_counts[majority_desired_version] > sum(desired_version_counts.itervalues())/2:
         res.append('A MAJORITY OF SHARES CONTAIN A VOTE FOR AN UNSUPPORTED SHARE IMPLEMENTATION! (v%i with %i%% support)\n'
-            'An upgrade is likely necessary. Check http://p2pool.forre.st/ for more information.' % (
+            'An upgrade is likely necessary. Check https://github.com/jtoomim/p2pool/tree/1mb_segwit or https://forum.bitcoin.com/pools/p2pool-decentralized-dos-resistant-trustless-censorship-resistant-pool-t69932-99999.html for more information.' % (
                 majority_desired_version, 100*desired_version_counts[majority_desired_version]/sum(desired_version_counts.itervalues())))
     
     if bitcoind_getinfo['warnings'] != '':

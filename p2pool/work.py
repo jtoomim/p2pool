@@ -20,7 +20,8 @@ print_throttle = 0.0
 class WorkerBridge(worker_interface.WorkerBridge):
     COINBASE_NONCE_LENGTH = 8
     
-    def __init__(self, node, my_pubkey_hash, donation_percentage, merged_urls, worker_fee, args, pubkeys, bitcoind):
+    def __init__(self, node, my_address, donation_percentage, merged_urls,
+                 worker_fee, args, pubkeys, bitcoind):
         worker_interface.WorkerBridge.__init__(self)
         self.recent_shares_ts_work = []
         
@@ -29,7 +30,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
         self.bitcoind = bitcoind
         self.pubkeys = pubkeys
         self.args = args
-        self.my_pubkey_hash = my_pubkey_hash
+        self.address = my_address
 
         self.donation_percentage = args.donation_percentage
         self.worker_fee = args.worker_fee
@@ -122,6 +123,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
         compute_work()
         
         self.new_work_event = variable.Event()
+
         @self.current_work.transitioned.watch
         def _(before, after):
             # trigger LP if version/previous_block/bits changed or transactions changed from nothing
@@ -156,12 +158,12 @@ class WorkerBridge(worker_interface.WorkerBridge):
         self.address_throttle=time.time()
         print "ATTEMPTING TO FRESHEN ADDRESS."
         self.address = yield deferral.retry('Error getting a dynamic address from bitcoind:', 5)(lambda: self.bitcoind.rpc_getnewaddress('p2pool'))()
-        new_pubkey = bitcoin_data.address_to_pubkey_hash(self.address, self.net)
         self.pubkeys.popleft()
-        self.pubkeys.addkey(new_pubkey)
+        self.pubkeys.addkey({'address': self.address})
         print " Updated payout pool:"
         for i in range(len(self.pubkeys.keys)):
-            print '    ...payout %d: %s(%f)' % (i, bitcoin_data.pubkey_hash_to_address(self.pubkeys.keys[i], self.net),self.pubkeys.keyweights[i],)
+            print('    ...payout %d: %s(%f)' %
+                    (i, self.address, self.pubkeys.keyweights[i]))
         self.pubkeys.updatestamp(c)
         print " Next address rotation in : %fs" % (time.time()-c+self.args.timeaddresses)
  
@@ -188,30 +190,38 @@ class WorkerBridge(worker_interface.WorkerBridge):
                         log.err()
         if self.args.address == 'dynamic':
             i = self.pubkeys.weighted()
-            pubkey_hash = self.pubkeys.keys[i]
+            address = self.pubkeys.keys[i]['address']
 
             c = time.time()
             if (c - self.pubkeys.stamp) > self.args.timeaddresses:
                 self.freshen_addresses(c)
 
         if random.uniform(0, 100) < self.worker_fee:
-            pubkey_hash = self.my_pubkey_hash
+            address = self.address
         else:
             try:
-                pubkey_hash = bitcoin_data.address_to_pubkey_hash(user, self.node.net.PARENT)
-            except: # XXX blah
+                if self.node.best_share_var.value is not None:
+                    share_type = type(self.node.tracker.items[self.node.best_share_var.value])
+                else:
+                    share_type = p2pool_data.Share
+
+                ret = bitcoin_data.address_to_pubkey_hash(user, self.node.net.PARENT)
+                if share_type.VERSION < 34 and ret[1] != self.node.net.PARENT.ADDRESS_VERSION:
+                    print("not supporting %s yet, share version needs to be 34, but is %s."
+                            % (user, share_type.VERSION))
+                    raise ValueError
+                address = user
+            except Exception: # XXX blah
                 if self.args.address != 'dynamic':
-                    pubkey_hash = self.my_pubkey_hash
-        
-        return user, pubkey_hash, desired_share_target, desired_pseudoshare_target
+                    address = self.address
+        return (user, address, desired_share_target, desired_pseudoshare_target)
     
     def preprocess_request(self, user):
         if (self.node.p2p_node is None or len(self.node.p2p_node.peers) == 0) and self.node.net.PERSIST:
             raise jsonrpc.Error_for_code(-12345)(u'p2pool is not connected to any peers')
         if time.time() > self.current_work.value['last_update'] + 60:
             raise jsonrpc.Error_for_code(-12345)(u'lost contact with bitcoind')
-        user, pubkey_hash, desired_share_target, desired_pseudoshare_target = self.get_user_details(user)
-        return pubkey_hash, desired_share_target, desired_pseudoshare_target
+        return self.get_user_details(user)
     
     def _estimate_local_hash_rate(self):
         if len(self.recent_shares_ts_work) == 50:
@@ -234,10 +244,12 @@ class WorkerBridge(worker_interface.WorkerBridge):
         addr_hash_rates = {}
         datums, dt = self.local_addr_rate_monitor.get_datums_in_last()
         for datum in datums:
-            addr_hash_rates[datum['pubkey_hash']] = addr_hash_rates.get(datum['pubkey_hash'], 0) + datum['work']/dt
+            addr_hash_rates[datum['address']] = \
+                    addr_hash_rates.get(datum['address'], 0) + datum['work']/dt
         return addr_hash_rates
  
-    def get_work(self, pubkey_hash, desired_share_target, desired_pseudoshare_target, worker_ip=None):
+    def get_work(self, user, address, desired_share_target,
+                 desired_pseudoshare_target, worker_ip=None):
         global print_throttle
         t0 = time.time()
         if (self.node.p2p_node is None or len(self.node.p2p_node.peers) == 0) and self.node.net.PERSIST:
@@ -303,7 +315,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
             lookbehind = 3600//self.node.net.SHARE_PERIOD
             block_subsidy = self.node.bitcoind_work.value['subsidy']
             if previous_share is not None and self.node.tracker.get_height(previous_share.hash) > lookbehind:
-                expected_payout_per_block = local_addr_rates.get(pubkey_hash, 0)/p2pool_data.get_pool_attempts_per_second(self.node.tracker, self.node.best_share_var.value, lookbehind) \
+                expected_payout_per_block = local_addr_rates.get(address, 0)/p2pool_data.get_pool_attempts_per_second(self.node.tracker, self.node.best_share_var.value, lookbehind) \
                     * block_subsidy*(1-self.donation_percentage/100) # XXX doesn't use global stale rate to compute pool hash
                 if expected_payout_per_block < self.node.net.PARENT.DUST_THRESHOLD:
                     desired_share_target = min(desired_share_target,
@@ -320,7 +332,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
                         ] + ([mm_data] if mm_data else []) + self.args.coinb_texts
                     ) + self.current_work.value['coinbaseflags'])[:100],
                     nonce=random.randrange(2**32),
-                    pubkey_hash=pubkey_hash,
+                    address=address,
                     subsidy=self.current_work.value['subsidy'],
                     donation=math.perfect_round(65535*self.donation_percentage/100),
                     stale_info=(lambda (orphans, doas), total, (orphans_recorded_in_chain, doas_recorded_in_chain):
@@ -386,7 +398,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
                 print_throttle = time.time()
 
         #need this for stats
-        self.last_work_shares.value[bitcoin_data.pubkey_hash_to_address(pubkey_hash, self.node.net.PARENT)]=share_info['bits']
+        self.last_work_shares.value[address] = share_info['bits']
         
         ba = dict(
             version=max(self.current_work.value['version'], 0x20000000),
@@ -415,7 +427,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
             pow_hash = self.node.net.PARENT.POW_FUNC(bitcoin_data.block_header_type.pack(header))
             try:
                 if pow_hash <= header['bits'].target or p2pool.DEBUG:
-                    helper.submit_block(dict(header=header, txs=[new_gentx] + other_transactions), False, self.node.factory, self.node.bitcoind, self.node.bitcoind_work, self.node.net)
+                    helper.submit_block(dict(header=header, txs=[new_gentx] + other_transactions), False, self.node)
                     if pow_hash <= header['bits'].target:
                         print
                         print 'GOT BLOCK FROM MINER! Passing to bitcoind! %s%064x' % (self.node.net.PARENT.BLOCK_EXPLORER_URL_PREFIX, header_hash)
@@ -469,15 +481,16 @@ class WorkerBridge(worker_interface.WorkerBridge):
                     ' DEAD ON ARRIVAL' if not on_time else '',
                 )
 
-                # node.py will sometimes forget transactions if bitcoind's work has changed since this stratum
-                # job was assigned. Fortunately, the tx_map is still in in our scope from this job, so we can use that
-                # to refill it if needed.
+                if self.node.cur_share_ver < 34:
+                    # node.py will sometimes forget transactions if bitcoind's work has changed since this stratum
+                    # job was assigned. Fortunately, the tx_map is still in in our scope from this job, so we can use that
+                    # to refill it if needed.
 
-                known_txs = self.node.known_txs_var.value
-                missing = {hsh:val for (hsh, val) in tx_map.iteritems() if not hsh in known_txs}
-                if missing:
-                    print "Warning: %i transactions were erroneously evicted from known_txs_var. Refilling now." % len(missing)
-                    self.node.known_txs_var.add(missing)
+                    known_txs = self.node.known_txs_var.value
+                    missing = {hsh:val for (hsh, val) in tx_map.iteritems() if not hsh in known_txs}
+                    if missing:
+                        print "Warning: %i transactions were erroneously evicted from known_txs_var. Refilling now." % len(missing)
+                        self.node.known_txs_var.add(missing)
 
                 self.my_share_hashes.add(share.hash)
                 if not on_time:
@@ -515,7 +528,7 @@ class WorkerBridge(worker_interface.WorkerBridge):
                 while len(self.recent_shares_ts_work) > 50:
                     self.recent_shares_ts_work.pop(0)
                 self.local_rate_monitor.add_datum(dict(work=bitcoin_data.target_to_average_attempts(target), dead=not on_time, user=user, share_target=share_info['bits'].target))
-                self.local_addr_rate_monitor.add_datum(dict(work=bitcoin_data.target_to_average_attempts(target), pubkey_hash=pubkey_hash))
+                self.local_addr_rate_monitor.add_datum(dict(work=bitcoin_data.target_to_average_attempts(target), address=address))
             t1 = time.time()
             if p2pool.BENCH and (t1-t0) > .01: print "%8.3f ms for work.py:got_response()" % ((t1-t0)*1000.)
 
